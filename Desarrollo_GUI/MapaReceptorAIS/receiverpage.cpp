@@ -14,14 +14,20 @@
 #include <QProgressBar>
 #include <QPushButton>
 #include <QSettings>
+#include <QSlider>
 #include <QSpinBox>
 #include <QStandardPaths>
 #include <QVBoxLayout>
 
+#include <cmath>
 #include <utility>
 
 namespace {
 constexpr int kLevelMax = 1500;      // por encima de este nivel el receptor se acerca a saturar
+constexpr double kGainMaxDb = 60.0;  // rango del VGA del ADRF6850
+constexpr int kSliderSteps = 2;      // pasos del slider por dB (0,5 dB)
+constexpr int kGainDebounceMs = 200; // al arrastrar el slider se manda una orden cada tanto, no una por pixel
+constexpr double kSlopeBreakDb = 30.0; // el driver invierte la pendiente al pasar ~31 dB (y vuelve debajo de ~29 dB)
 constexpr double kSpanSeconds = 120; // ventana del grafico
 constexpr int kDisplayMs = 100;      // el estado llega cada 20 ms: se muestra diez veces por segundo
 constexpr quint16 kDefaultControlPort = 1005;
@@ -138,7 +144,7 @@ private:
     QElapsedTimer m_clock;
     double m_target = 0;
     double m_gainMin = 0;
-    double m_gainMax = 30;
+    double m_gainMax = 60;
 };
 
 ReceiverPage::ReceiverPage(QWidget *parent)
@@ -200,6 +206,7 @@ ReceiverPage::ReceiverPage(QWidget *parent)
 
     auto *root = new QVBoxLayout(this);
     root->addLayout(top);
+    root->addWidget(makeGainBox());
     root->addWidget(plotBox, 1);
     root->addWidget(csv);
 
@@ -219,6 +226,165 @@ ReceiverPage::ReceiverPage(QWidget *parent)
     connect(&m_second, &QTimer::timeout, this, &ReceiverPage::onSecond);
     m_second.start(1000);
     resetDisplay();
+}
+
+QGroupBox *ReceiverPage::makeGainBox()
+{
+    m_gainBox = new QGroupBox(tr("Ganancia del VGA"));
+    m_agcAuto = new QCheckBox(tr("AGC automático"));
+    m_agcAuto->setToolTip(tr("Con la casilla marcada la ganancia la mueve el AGC del servidor. Mover el slider la desmarca: "
+                             "el AGC queda desactivado y la ganancia fija en lo que se eligió."));
+    m_gainSlider = new QSlider(Qt::Horizontal);
+    m_gainSlider->setRange(0, int(kGainMaxDb * kSliderSteps));
+    m_gainSlider->setSingleStep(1);
+    m_gainSlider->setPageStep(10 * kSliderSteps);
+    m_gainSlider->setTickPosition(QSlider::TicksBelow);
+    m_gainSlider->setTickInterval(10 * kSliderSteps);
+    m_gainSlider->setToolTip(tr("Ganancia del VGA, de 0 a 60 dB en pasos de 0,5 dB"));
+    m_gainSpin = new QDoubleSpinBox;
+    m_gainSpin->setRange(0.0, kGainMaxDb);
+    m_gainSpin->setDecimals(1);
+    m_gainSpin->setSingleStep(0.5);
+    m_gainSpin->setSuffix(tr(" dB"));
+    m_gainSpin->setKeyboardTracking(false); // la orden sale con Enter o las flechas, no con cada tecla
+    m_vgaInfo = new QLabel(QStringLiteral("—"));
+    m_vgaInfo->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_gainMessage = new QLabel;
+    m_gainMessage->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    auto *hint = new QLabel(tr("Hasta ~30 dB el VGA usa pendiente positiva (VGAIN sube con la ganancia, 25 mV/dB). Por encima el servidor "
+                               "invierte la pendiente (CR30) y VGAIN vuelve a bajar desde 750 mV: así llega a 60 dB sin pasar de 775 mV, "
+                               "dentro de lo que da el DAC."));
+    hint->setWordWrap(true);
+    QFont small = hint->font();
+    small.setPointSizeF(small.pointSizeF() * 0.9);
+    hint->setFont(small);
+
+    auto *row = new QHBoxLayout;
+    row->addWidget(m_agcAuto);
+    row->addSpacing(12);
+    row->addWidget(new QLabel(QStringLiteral("0 dB")));
+    row->addWidget(m_gainSlider, 1);
+    row->addWidget(new QLabel(QStringLiteral("60 dB")));
+    row->addWidget(m_gainSpin);
+    auto *form = new QFormLayout;
+    form->addRow(tr("VGA:"), m_vgaInfo);
+    form->addRow(QString(), m_gainMessage);
+    auto *layout = new QVBoxLayout(m_gainBox);
+    layout->addLayout(row);
+    layout->addLayout(form);
+    layout->addWidget(hint);
+
+    m_gainDebounce.setSingleShot(true);
+    m_gainDebounce.setInterval(kGainDebounceMs);
+    connect(&m_gainDebounce, &QTimer::timeout, this, [this] {
+        m_awaitingGain = true;
+        m_gainMessage->setText(tr("Fijando %1 dB…").arg(m_pendingGain, 0, 'f', 1));
+        emit gainRequested(m_pendingGain);
+    });
+    connect(m_gainSlider, &QSlider::valueChanged, this, [this](int v) { onUserGain(double(v) / kSliderSteps); });
+    connect(m_gainSpin, &QDoubleSpinBox::valueChanged, this, [this](double v) { onUserGain(v); });
+    connect(m_agcAuto, &QCheckBox::toggled, this, [this](bool on) {
+        m_awaitingAgc = true;
+        m_gainMessage->setText(on ? tr("Activando el AGC…") : tr("Desactivando el AGC…"));
+        emit agcEnableRequested(on);
+    });
+    return m_gainBox;
+}
+
+void ReceiverPage::showGain(double gainDb)
+{
+    const QSignalBlocker b1(m_gainSlider), b2(m_gainSpin);
+    m_gainSlider->setValue(qRound(gainDb * kSliderSteps));
+    m_gainSpin->setValue(gainDb);
+}
+
+void ReceiverPage::onUserGain(double gainDb)
+{
+    gainDb = qBound(0.0, std::round(gainDb * kSliderSteps) / kSliderSteps, kGainMaxDb);
+    showGain(gainDb);
+    if (m_agc.active && !m_awaitingAgc) {
+        // Ganancia a mano: primero se apaga el AGC, o la volveria a mover con la proxima rafaga
+        const QSignalBlocker block(m_agcAuto);
+        m_agcAuto->setChecked(false);
+        m_awaitingAgc = true;
+        emit agcEnableRequested(false);
+    }
+    m_pendingGain = gainDb;
+    m_gainDebounce.start();
+}
+
+bool ReceiverPage::userIsEditingGain() const
+{
+    return m_gainDebounce.isActive() || m_awaitingGain || m_gainSlider->isSliderDown();
+}
+
+void ReceiverPage::updateGainControls()
+{
+    const bool usable = m_agcLinked && m_agc.available;
+    m_gainBox->setEnabled(usable);
+    if (!usable)
+        return;
+    // Con el AGC activo el slider sigue la ganancia que pone el AGC; igual se puede mover (eso lo desactiva)
+    if (!userIsEditingGain())
+        showGain(m_agc.gainDb);
+    if (!m_awaitingAgc) {
+        const QSignalBlocker block(m_agcAuto);
+        m_agcAuto->setChecked(m_agc.active);
+    }
+}
+
+void ReceiverPage::setVgainStatus(const VgainStatus &v)
+{
+    m_vgain = v;
+    if (!v.available) {
+        m_vgaInfo->setText(tr("VGAIN externo (el servidor se inició sin -d): la tensión se aplica a mano en J2"));
+        return;
+    }
+    const QString slope = m_slope < 0 ? tr("pendiente sin leer")
+                          : m_slope == 0 ? tr("pendiente positiva")
+                                         : coloredText(tr("pendiente negativa (invertida)"), "#8e44ad");
+    QString text = tr("VGAIN %1 mV (código %2 del DAC), %3").arg(v.effectiveMv).arg(v.code).arg(slope);
+    if (v.requestedMv > v.effectiveMv + 1)
+        text += QStringLiteral(" — ") + coloredText(tr("el DAC no llega a los %1 mV pedidos").arg(v.requestedMv), "#c0392b");
+    m_vgaInfo->setText(text);
+}
+
+void ReceiverPage::setVgaSlope(bool negative)
+{
+    m_slope = negative ? 1 : 0;
+    setVgainStatus(m_vgain);
+}
+
+void ReceiverPage::setGainCommandResult(bool ok, double gainDb)
+{
+    m_awaitingGain = false;
+    if (ok) {
+        const bool inverted = gainDb > kSlopeBreakDb;
+        m_gainMessage->setText(tr("Ganancia fijada en %1 dB%2")
+                                   .arg(gainDb, 0, 'f', 1)
+                                   .arg(inverted ? tr(" (zona de pendiente invertida)") : QString()));
+    } else {
+        m_gainMessage->setText(coloredText(tr("El servidor no aceptó la ganancia de %1 dB (ver /tmp/adrf.log en la Red Pitaya)")
+                                               .arg(gainDb, 0, 'f', 1),
+                                           "#c0392b"));
+    }
+}
+
+void ReceiverPage::setAgcCommandResult(bool ok, bool enabled)
+{
+    m_awaitingAgc = false;
+    if (ok) {
+        m_agc.active = enabled; // hasta que llegue el estado nuevo
+        if (!m_awaitingGain && !m_gainDebounce.isActive())
+            m_gainMessage->setText(enabled ? tr("AGC activado: mueve la ganancia desde el valor actual")
+                                           : tr("AGC desactivado: la ganancia queda fija"));
+    } else {
+        m_gainMessage->setText(coloredText(enabled ? tr("No se pudo activar el AGC (¿el ADRF está inicializado?)")
+                                                   : tr("No se pudo desactivar el AGC"),
+                                           "#c0392b"));
+        const QSignalBlocker block(m_agcAuto);
+        m_agcAuto->setChecked(m_agc.active);
+    }
 }
 
 quint16 ReceiverPage::controlPort() const
@@ -275,6 +441,13 @@ void ReceiverPage::resetDisplay()
     m_plot->clear();
     m_agc = AgcStatus();
     m_agcLinked = false;
+    m_slope = -1;
+    m_vgain = VgainStatus();
+    m_vgaInfo->setText(QStringLiteral("—"));
+    m_gainMessage->clear();
+    m_gainDebounce.stop();
+    m_awaitingGain = m_awaitingAgc = false;
+    updateGainControls();
 }
 
 void ReceiverPage::setReceiverActive(bool active)
@@ -327,7 +500,9 @@ void ReceiverPage::setAgcLink(bool linked, const QString &message)
     if (!linked) {
         m_agcState->setText(coloredText(message, "#c0392b"));
         m_agcState->setToolTip(message);
+        m_slope = -1;
     }
+    updateGainControls();
 }
 
 void ReceiverPage::setAgcStatus(const AgcStatus &s)
@@ -337,6 +512,7 @@ void ReceiverPage::setAgcStatus(const AgcStatus &s)
     m_agcState->setToolTip(QString());
     if (!s.available) {
         m_agcState->setText(coloredText(tr("no disponible (el servidor se inició sin -d)"), "#c0392b"));
+        updateGainControls();
         return;
     }
     m_agcState->setText(s.active ? coloredText(tr("activo"), "#27ae60") : coloredText(tr("inactivo"), "#d68910"));
@@ -352,8 +528,9 @@ void ReceiverPage::setAgcStatus(const AgcStatus &s)
     m_agcProtections->setText(count(s.protections));
     m_agcErrors->setText(s.errors ? coloredText(count(s.errors), "#c0392b") : count(s.errors));
     m_plot->setTarget(s.target);
-    m_plot->setGainRange(0, 30);
+    m_plot->setGainRange(0, kGainMaxDb);
     m_plot->add(s.gainDb, s.lastPeak);
+    updateGainControls();
 }
 
 void ReceiverPage::setDecoderStats(int channel, const AisDecoder::Stats &stats)

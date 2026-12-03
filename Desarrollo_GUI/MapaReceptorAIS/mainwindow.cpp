@@ -80,6 +80,13 @@ MainWindow::MainWindow(QWidget *parent)
     connect(m_adrf, &AdrfLink::statusUpdated, this, &MainWindow::onAgcStatus);
     connect(m_adrf, &AdrfLink::linkChanged, m_receiverPage, &ReceiverPage::setAgcLink);
     connect(m_adrf, &AdrfLink::linkChanged, this, &MainWindow::onAgcLink);
+    // Ganancia a mano y AGC automatico desde la pestana Receptor
+    connect(m_receiverPage, &ReceiverPage::gainRequested, m_adrf, &AdrfLink::setGain);
+    connect(m_receiverPage, &ReceiverPage::agcEnableRequested, m_adrf, &AdrfLink::setAgcEnabled);
+    connect(m_adrf, &AdrfLink::gainCommandDone, m_receiverPage, &ReceiverPage::setGainCommandResult);
+    connect(m_adrf, &AdrfLink::agcCommandDone, m_receiverPage, &ReceiverPage::setAgcCommandResult);
+    connect(m_adrf, &AdrfLink::vgainUpdated, m_receiverPage, &ReceiverPage::setVgainStatus);
+    connect(m_adrf, &AdrfLink::slopeUpdated, m_receiverPage, &ReceiverPage::setVgaSlope);
     connect(m_receiverPage, &ReceiverPage::controlPortChanged, this, [this](quint16 port) {
         if (m_adrf->isOpen())
             m_adrf->open(m_connection->config().host, port);

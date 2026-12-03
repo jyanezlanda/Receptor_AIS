@@ -2,6 +2,7 @@
 #define ADRFLINK_H
 
 #include <QByteArray>
+#include <QList>
 #include <QMetaType>
 #include <QObject>
 #include <QString>
@@ -31,14 +32,26 @@ struct AgcStatus
 };
 Q_DECLARE_METATYPE(AgcStatus)
 
+// Tension de VGAIN que entrega el DAC (respuesta de GET_VGAIN).
+struct VgainStatus
+{
+    bool available = false;   // el servidor maneja VGAIN por el DAC (-d)
+    int code = 0;             // codigo del DAC
+    int requestedMv = 0;      // tension que pidio el driver
+    int effectiveMv = 0;      // tension que da ese codigo (menor que la pedida si el DAC no llega)
+};
+Q_DECLARE_METATYPE(VgainStatus)
+
 /*
- * Enlace con el servidor del ADRF de la Red Pitaya (adrf_server, puerto 1005): consulta el estado del AGC dos veces por segundo
- * (comando AGC_GET). Solo lee: no cambia la ganancia ni los parametros. Si se pierde el enlace o el servidor no contesta, lo dice y
- * reintenta cada dos segundos mientras siga abierto. El servidor atiende un cliente a la vez: con otro conectado (por ejemplo un
- * notebook) no contesta y el enlace queda reintentando.
+ * Enlace con el servidor del ADRF de la Red Pitaya (adrf_server, puerto 1005). Dos veces por segundo consulta el estado del AGC
+ * (AGC_GET) y la tension de VGAIN (GET_VGAIN). Ademas manda las ordenes de la pestana Receptor: fijar la ganancia (SET_GAIN),
+ * activar o desactivar el AGC (AGC_SET, sin tocar sus parametros) y leer CR30 para saber con que pendiente quedo el VGA.
+ * Si se pierde el enlace o el servidor no contesta, lo dice y reintenta cada dos segundos mientras siga abierto. El servidor atiende
+ * un cliente a la vez: con otro conectado (por ejemplo un notebook) no contesta y el enlace queda reintentando.
  *
- * Protocolo (little-endian): un byte de comando y cuatro de payload; AGC_GET (0x1C) contesta un byte (0x01 = el AGC esta disponible)
- * y 88 bytes: nueve palabras de estado y trece de parametros (en las unidades del cable). Es asincrono.
+ * Protocolo (little-endian): un byte de comando y cuatro de payload; una consulta a la vez. Las ordenes pasan antes que las consultas
+ * periodicas. La inversion de la pendiente del VGA (por encima de ~31 dB) la hace el driver del servidor al fijar la ganancia
+ * (ADRF6850_VGA_DOBLE_PENDIENTE): asi la ganancia llega a 60 dB con VGAIN <= 775 mV, dentro de lo que da el DAC.
  */
 class AdrfLink : public QObject
 {
@@ -56,17 +69,38 @@ public:
     // Decodifica una respuesta completa de AGC_GET (89 bytes). Falso si es corta.
     static bool parse(const QByteArray &frame, AgcStatus *out);
 
+public slots:
+    void setGain(double gainDb);          // SET_GAIN; contesta con gainCommandDone
+    void setAgcEnabled(bool enabled);     // AGC_SET sin parametros nuevos ni ganancia inicial; contesta con agcCommandDone
+
 signals:
     void statusUpdated(const AgcStatus &status);
+    void vgainUpdated(const VgainStatus &status);
+    void slopeUpdated(bool negative);                      // CR30 bit 2: 0 = pendiente positiva, 1 = negativa
+    void gainCommandDone(bool ok, double gainDb);
+    void agcCommandDone(bool ok, bool enabled);
     void linkChanged(bool linked, const QString &message);
 
 private:
+    enum class Kind { AgcGet, VgainGet, SetGain, AgcSetHead, AgcSetBody, ReadCr30 };
+    struct Request
+    {
+        Kind kind = Kind::AgcGet;
+        QByteArray bytes;     // lo que se manda
+        int replyBytes = 1;   // largo de la respuesta
+        double value = 0.0;   // ganancia pedida, o 1/0 para activar/desactivar el AGC
+    };
+
     void connectNow();
-    void requestStatus();
+    void pollStatus();
+    void enqueueCommand(const Request &request, bool front = false);
+    void sendNext();
     void onReadyRead();
+    void handleReply(const Request &request, const QByteArray &reply);
     void onTimeout();
     void drop(const QString &message);
     void setLink(bool linked, const QString &message);
+    static Request command(Kind kind, char cmd, quint32 payload, int replyBytes, double value = 0.0);
 
     QTcpSocket *m_socket = nullptr;
     QTimer m_poll;
@@ -79,6 +113,10 @@ private:
     bool m_connecting = false;
     QString m_lastMessage;
     QByteArray m_buffer;
+    QList<Request> m_commands;   // ordenes del usuario: van primero
+    QList<Request> m_polls;      // consultas periodicas
+    bool m_busy = false;
+    Request m_current;
 };
 
 #endif // ADRFLINK_H
